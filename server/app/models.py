@@ -1,6 +1,6 @@
-from pydantic import BaseModel
-from typing import Optional
+from pydantic import BaseModel, Field
+
 
 class ChatRequest(BaseModel):
-    prompt: str
-    session_id: Optional[str] = "default"
+    prompt: str = Field(min_length=1, max_length=1000)
+    session_id: str = Field(default="default", min_length=1, max_length=100)

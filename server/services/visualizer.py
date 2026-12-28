@@ -1,138 +1,102 @@
-import plotly.graph_objects as go
-import plotly.express as px
-import pandas as pd
+import json
+
 import numpy as np
+import plotly.graph_objects as go
 
-def temperature_depth_plot(df: pd.DataFrame):
-    """Generate variable vs depth plot"""
-    if df.empty or "pressure" not in df.columns:
-        return None
-    
-    variable = "temperature" if "temperature" in df.columns else "salinity"
-    if variable not in df.columns:
-        return None
-    
-    # Sample data if too large
-    plot_df = df.sample(min(1000, len(df))) if len(df) > 1000 else df
-    
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=plot_df[variable],
-        y=plot_df["pressure"],
-        mode="markers",
-        marker=dict(
-            size=5,
-            color=plot_df[variable],
-            colorscale="Viridis",
-            showscale=True,
-            colorbar=dict(title=variable.capitalize())
-        ),
-        name=variable.capitalize(),
-        text=[f"{variable}: {v:.2f}<br>Depth: {d:.0f} dbar" for v, d in zip(plot_df[variable], plot_df["pressure"])],
-        hovertemplate='%{text}<extra></extra>'
-    ))
-    
-    fig.update_layout(
-        title=f"{variable.capitalize()} vs Depth Profile",
-        xaxis_title=f"{variable.capitalize()} ({'°C' if variable == 'temperature' else 'PSU'})",
-        yaxis_title="Depth (dbar)",
-        yaxis=dict(autorange="reversed"),
-        height=450,
-        template="plotly_white",
-        hovermode='closest'
-    )
-    
-    return fig.to_json()
+from services.analysis import UNITS, label, with_unit
 
-def generate_heatmap(df: pd.DataFrame, variable: str):
-    """Generate geographic heatmap"""
-    if df.empty or variable not in df.columns:
-        return None
-    
-    if "latitude" not in df.columns or "longitude" not in df.columns:
-        return None
-    
-    # Sample for performance
-    plot_df = df.sample(min(2000, len(df))) if len(df) > 2000 else df
-    
-    # Create grid for heatmap
-    lat_bins = np.linspace(plot_df["latitude"].min(), plot_df["latitude"].max(), 30)
-    lon_bins = np.linspace(plot_df["longitude"].min(), plot_df["longitude"].max(), 30)
-    
-    plot_df['lat_bin'] = pd.cut(plot_df['latitude'], bins=lat_bins)
-    plot_df['lon_bin'] = pd.cut(plot_df['longitude'], bins=lon_bins)
-    
-    heatmap_data = plot_df.groupby(['lat_bin', 'lon_bin'])[variable].mean().reset_index()
-    heatmap_data['lat'] = heatmap_data['lat_bin'].apply(lambda x: x.mid)
-    heatmap_data['lon'] = heatmap_data['lon_bin'].apply(lambda x: x.mid)
-    
-    fig = go.Figure(go.Scattermapbox(
-        lat=heatmap_data['lat'],
-        lon=heatmap_data['lon'],
-        mode='markers',
-        marker=dict(
-            size=15,
-            color=heatmap_data[variable],
-            colorscale='RdYlBu_r' if variable == 'temperature' else 'Viridis',
-            showscale=True,
-            colorbar=dict(title=variable.capitalize()),
-            opacity=0.7
-        ),
-        text=[f"{variable}: {v:.2f}" for v in heatmap_data[variable]],
-        hovertemplate='Lat: %{lat:.2f}<br>Lon: %{lon:.2f}<br>%{text}<extra></extra>'
-    ))
-    
-    fig.update_layout(
-        mapbox_style="open-street-map",
-        mapbox=dict(
-            center=dict(lat=plot_df["latitude"].mean(), lon=plot_df["longitude"].mean()),
-            zoom=2
-        ),
-        height=450,
-        margin={"r":0,"t":30,"l":0,"b":0},
-        title=f"{variable.capitalize()} Geographic Distribution"
-    )
-    
-    return fig.to_json()
+MAX_POINTS = 4000
+SCALES = {"temperature": "RdYlBu_r", "salinity": "Viridis", "pressure": "Blues", "oxygen": "Blues", "chlorophyll": "Greens",
+          "nitrate": "Purples", "ph": "Plasma"}
 
-def generate_probability_distribution(df: pd.DataFrame, variable: str):
-    """Generate probability distribution histogram"""
-    if df.empty or variable not in df.columns:
+
+def _dump(title, fig):
+    fig.update_layout(template="plotly_white", paper_bgcolor="white", font=dict(family="system-ui, sans-serif"))
+    figure = json.loads(fig.to_json())
+    figure["layout"].pop("template", None)  # large, and Plotly's own defaults are close to it
+    return {"title": title, "figure": figure}
+
+
+def _axis(variable):
+    if variable == "pressure":
+        return "Depth (dbar)"
+    name, unit = label(variable), UNITS[variable]
+    name = name if name == "pH" else name.capitalize()
+    return f"{name} ({unit})" if unit else name
+
+
+def points_map(title, lat, lon, values, text, scale="Viridis", unit="", midpoint=None):
+    """Coloured markers at real positions on OpenStreetMap."""
+    lat, lon, values, text = (np.asarray(x) for x in (lat, lon, values, text))
+    if not len(lat):
         return None
-    
-    # Calculate statistics
-    mean_val = df[variable].mean()
-    median_val = df[variable].median()
-    std_val = df[variable].std()
-    
-    fig = go.Figure()
-    
-    # Histogram
-    fig.add_trace(go.Histogram(
-        x=df[variable],
-        nbinsx=50,
-        name="Frequency",
-        marker_color="#3b82f6",
-        opacity=0.7,
-        hovertemplate='Value: %{x:.2f}<br>Count: %{y}<extra></extra>'
-    ))
-    
-    # Add mean line
-    fig.add_vline(x=mean_val, line_dash="dash", line_color="red", 
-                  annotation_text=f"Mean: {mean_val:.2f}", annotation_position="top")
-    
-    # Add median line
-    fig.add_vline(x=median_val, line_dash="dash", line_color="green",
-                  annotation_text=f"Median: {median_val:.2f}", annotation_position="bottom")
-    
-    fig.update_layout(
-        title=f"{variable.capitalize()} Distribution (σ={std_val:.2f})",
-        xaxis_title=f"{variable.capitalize()} ({'°C' if variable == 'temperature' else 'PSU'})",
-        yaxis_title="Frequency",
-        height=350,
-        template="plotly_white",
-        showlegend=False,
-        bargap=0.1
-    )
-    
-    return fig.to_json()
+    if len(lat) > MAX_POINTS:
+        pick = np.random.default_rng(0).choice(len(lat), MAX_POINTS, replace=False)
+        lat, lon, values, text = lat[pick], lon[pick], values[pick], text[pick]
+    radians = np.radians(lon.astype(float))
+    centre = float(np.degrees(np.arctan2(np.sin(radians).mean(), np.cos(radians).mean())))
+    spread = float(lat.max() - lat.min())
+    marker = dict(size=8 if len(lat) < 1500 else 6, color=np.round(values.astype(float), 3).tolist(), colorscale=scale,
+                  showscale=True, opacity=0.8, colorbar=dict(title=unit))
+    if midpoint is not None:
+        marker["cmid"] = midpoint
+    fig = go.Figure(go.Scattermapbox(lat=np.round(lat.astype(float), 3).tolist(), lon=np.round(lon.astype(float), 3).tolist(),
+                                     mode="markers", marker=marker, text=text.tolist(), hovertemplate="%{text}<extra></extra>"))
+    fig.update_layout(height=450, margin=dict(r=0, t=0, l=0, b=0), mapbox=dict(
+        style="open-street-map", zoom=0.6 if spread > 60 else 2 if spread > 15 else 3,
+        center=dict(lat=float(lat.astype(float).mean()), lon=centre)))
+    return _dump(title, fig)
+
+
+def float_map(df, variable):
+    """One marker per profile, coloured by its shallowest matching reading."""
+    if df.empty:
+        return None
+    grouped = df.groupby("profile", observed=True)["pressure"]
+    deepest = variable == "pressure"
+    rows = df.loc[grouped.idxmax() if deepest else grouped.idxmin()]
+    text = [f"Float {p}<br>{t:%d %b %Y %H:%M} UTC<br>{with_unit(f'{v:.2f}', variable)} at {max(d, 0):.0f} dbar"
+            for p, t, v, d in zip(rows["platform"], rows["time"], rows[variable], rows["pressure"])]
+    title = "Deepest reading by float" if deepest else f"Shallowest matching {label(variable)} reading by float"
+    return points_map(title, rows["latitude"], rows["longitude"], rows[variable], text, SCALES[variable], UNITS[variable])
+
+
+def depth_profile(df, variable):
+    """Variable against depth. Pressure *is* depth, so it has no profile."""
+    if df.empty or variable == "pressure":
+        return None
+    points = df.sample(3000, random_state=0) if len(df) > 3000 else df
+    fig = go.Figure(go.Scattergl(
+        x=points[variable].round(3).tolist(), y=points["pressure"].round(1).tolist(), mode="markers",
+        marker=dict(size=4, color=points["latitude"].round(1).tolist(), colorscale="RdBu", opacity=0.6,
+                    showscale=True, colorbar=dict(title="Latitude")),
+        hovertemplate="%{x:.2f} " + UNITS[variable] + "<br>%{y:.0f} dbar<br>Latitude %{marker.color}<extra></extra>"))
+    fig.update_layout(xaxis_title=_axis(variable), yaxis_title="Depth (dbar)", yaxis=dict(autorange="reversed"),
+                      height=450, margin=dict(t=20, r=10))
+    return _dump("Depth profile", fig)
+
+
+def distribution(df, variable):
+    """Histogram, binned here so the browser is not sent every measurement."""
+    values = df[variable].dropna()
+    if values.empty:
+        return None
+    counts, edges = np.histogram(values, bins=50)
+    fig = go.Figure(go.Bar(
+        x=((edges[:-1] + edges[1:]) / 2).round(3).tolist(), y=counts.tolist(), width=float(edges[1] - edges[0]),
+        marker_color="#3b82f6", hovertemplate="%{x:.2f} " + UNITS[variable] + "<br>%{y} measurements<extra></extra>"))
+    for value, name, color, side in ((values.mean(), "Mean", "#dc2626", "top right"), (values.median(), "Median", "#15803d", "top left")):
+        fig.add_vline(x=float(value), line_dash="dash", line_color=color, annotation_text=f"{name} {value:.2f}", annotation_position=side)
+    fig.update_layout(xaxis_title=_axis(variable), yaxis_title="Measurements", height=450, showlegend=False, margin=dict(t=30, r=10))
+    return _dump("Distribution of values", fig)
+
+
+def lines(title, y_title, series, x_title="", x_format=None):
+    """Line chart. `series` is a list of (name, x values, y values, colour, dash)."""
+    fig = go.Figure([go.Scatter(x=list(x), y=[None if v is None or not np.isfinite(v) else round(float(v), 3) for v in y],
+                                name=name, mode="lines", line=dict(color=color, dash=dash, width=2)) for name, x, y, color, dash in series])
+    fig.update_layout(xaxis_title=x_title, yaxis_title=y_title, height=380, margin=dict(t=20, r=10), hovermode="x unified",
+                      showlegend=len(series) > 1, legend=dict(orientation="h", y=1.12))
+    if x_format:
+        fig.update_xaxes(tickformat=x_format)
+    return _dump(title, fig)

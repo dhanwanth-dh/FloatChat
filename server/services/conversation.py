@@ -1,30 +1,24 @@
-from datetime import datetime
+"""Remembers each session's last question for follow-ups. Bounded, in memory, no text stored."""
+import threading
+from collections import OrderedDict
+
+MAX_SESSIONS = 2000
+
 
 class ConversationManager:
     def __init__(self):
-        self.conversations = {}
-    
-    def add_message(self, session_id, role, content, metadata=None):
-        if session_id not in self.conversations:
-            self.conversations[session_id] = []
-        
-        self.conversations[session_id].append({
-            "role": role,
-            "content": content,
-            "metadata": metadata,
-            "timestamp": datetime.now().isoformat()
-        })
-    
-    def get_history(self, session_id, limit=10):
-        if session_id not in self.conversations:
-            return []
-        return self.conversations[session_id][-limit:]
-    
-    def get_context(self, session_id):
-        history = self.get_history(session_id, limit=5)
-        context = ""
-        for msg in history:
-            context += f"{msg['role']}: {msg['content']}\n"
-        return context
+        self._queries, self._lock = OrderedDict(), threading.Lock()
+
+    def last_query(self, session_id):
+        with self._lock:
+            return self._queries.get(session_id)
+
+    def set_query(self, session_id, query):
+        with self._lock:
+            self._queries[session_id] = query
+            self._queries.move_to_end(session_id)
+            while len(self._queries) > MAX_SESSIONS:
+                self._queries.popitem(last=False)
+
 
 conversation_manager = ConversationManager()

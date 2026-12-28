@@ -1,132 +1,122 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter
+
 from app.models import ChatRequest
-from services.data_loader import load_data
-from services.query_engine import parse_prompt, filter_data
-from services.visualizer import temperature_depth_plot, generate_heatmap, generate_probability_distribution
-from services.ai_engine import summarize, train_model, load_model, analyze_anomalies, get_location_insights, calculate_probabilities
+from services import answers, responder
+from services.answers import result
 from services.conversation import conversation_manager
-from services.tsunami_predictor import generate_tsunami_analysis
-from services.intelligent_responder import generate_intelligent_response, classify_query_intent
-from services.external_ai import is_oceanographic_query, get_fallback_response
+from services.datasets import DATASETS
+from services.hazards import hazard_report
+from services.history import archive, sst_history
+from services.live_data import store
+from services.query_engine import GLOSSARY, filter_data, glossary_term, in_regions, parse_prompt
 
 router = APIRouter()
 
-df = load_data()
+ARGO = {"title": "ARGO temperature and salinity", "provider": "ARGO via Argovis", "url": "https://argovis.colorado.edu"}
+STORED = {"heatwave": answers.heatwave, "coral": answers.coral, "waves": answers.waves_and_wind, "wind": answers.waves_and_wind,
+          "sea_ice": answers.sea_ice, "co2": answers.co2, "sea_level": answers.sea_level, "climate": answers.climate}
+FROM_FLOATS = ("temperature", "salinity", "pressure")
 
 
-if not load_model() and not df.empty:
-    train_result = train_model(df)
-    if train_result:
-        print(f"✅ AI Model trained: R² = {train_result['r2_score']}, Samples = {train_result['samples']}")
+def past(query):
+    """Answer about earlier years: the long surface record, or the ARGO archive for everything else."""
+    if query.years and query.years[0] > datetime.now(timezone.utc).year:
+        return result("I can't see the future: I only hold measurements, not forecasts.", kind="info")
+    if query.variable == "temperature" and query.min_depth is None and (query.max_depth or 0) <= 50:
+        found = answers.surface_history(query)
+        if found:
+            return found
+    df = archive.frame()
+    if df is None or query.variable not in df:
+        return result(f"I have no historical record of {responder.label(query.variable)}, only the latest measurements. Ask again without the period to see those.", kind="info")
+    rows = filter_data(df, query)
+    if rows.empty:
+        return result(f"My archive has no {responder.label(query.variable)} measurements for {responder.place(query)}{responder.depth_phrase(query)} in that period. "
+                      "It holds 686 profiles from 2002 to 2025.", [answers.ARCHIVE_SOURCE], kind="info")
+    first, last = rows["time"].min().year, rows["time"].max().year
+    found = responder.measurements(rows, query, answers.ARCHIVE_SOURCE, f", {first}" if first == last else f", {first} to {last}")
+    found["summary"] += "\n\nThis archive is a small sample and its floats drift, so it can't show a reliable trend."
+    return found
+
+
+def floats(query):
+    """Answer from live float data."""
+    if query.variable in FROM_FLOATS:
+        df, status = store.snapshot()
+        source = ARGO
+    else:
+        dataset = DATASETS[query.variable]
+        df, info = dataset.frame(), dataset.info()
+        source = answers.source(query.variable)
+        status = {"state": "live" if df is not None else info["state"], "window_days": 10, "incomplete": False,
+                  "last_refresh": None, "latest_profile": info["as_of"]}
+    rows = filter_data(df, query) if df is not None else None
+    if rows is None or rows.empty:
+        return result(responder.no_data(query, status), kind="info")
+    found = responder.coverage(rows, query, source) if query.intent == "coverage" else responder.measurements(rows, query, source)
+    notes = responder.caveats(query, status)
+    if notes:
+        found["summary"] += f"\n\n{notes}"
+    return found
+
+
+def answer(prompt, query):
+    if query.intent == "off_topic":
+        return result(responder.OFF_TOPIC + responder.EXAMPLES, kind="info")
+    if query.intent == "help":
+        return result(responder.HELP + responder.EXAMPLES, kind="info")
+    if query.intent == "glossary":
+        return result(GLOSSARY[glossary_term(prompt)], kind="info")
+    if query.intent == "sources":
+        return answers.list_sources(store.snapshot()[1])
+    if query.intent == "tides":
+        return answers.tides(query, prompt)
+
+    if query.intent in ("hazard", "storms"):
+        text = prompt.lower()
+        quakes = query.intent == "hazard" and "flood" not in text
+        storms = query.intent == "storms" or any(w in text for w in ("flood", "disaster", "hazard"))
+        found = hazard_report(query.regions, quakes, storms)
+    elif query.intent == "marine_life":
+        df, _ = store.snapshot()
+        found = responder.marine_life(in_regions(df, query.regions), query, answers.species(query.regions), [answers.OBIS_SOURCE, ARGO])
+    elif query.intent == "currents":
+        found = answers.currents(query)
+    elif query.intent in STORED:
+        found = STORED[query.intent](query)
+    elif query.years or query.wants_history:
+        found = past(query)
+    else:
+        found = floats(query)
+    if query.wants_forecast:
+        found["summary"] += f"\n\n{responder.FORECAST}"
+    return found
+
 
 @router.post("/chat")
 def chat(request: ChatRequest):
     session_id = request.session_id
-    conversation_manager.add_message(session_id, "user", request.prompt)
-    
-    # Check if user wants visualizations
-    show_visualizations = any(word in request.prompt.lower() for word in ["graph", "chart", "plot", "heatmap", "map", "visualize", "show"])
-    
-    if not is_oceanographic_query(request.prompt):
-        fallback_response = get_fallback_response(request.prompt)
-        conversation_manager.add_message(session_id, "assistant", fallback_response)
-        return {
-            "summary": fallback_response,
-            "query_type": "external",
-            "conversation_history": conversation_manager.get_history(session_id)
-        }
-    
-    intent = classify_query_intent(request.prompt)
-    
-    if intent == "tsunami":
-        tsunami_analysis = generate_tsunami_analysis(df, request.prompt)
-        conversation_manager.add_message(session_id, "assistant", tsunami_analysis["summary"])
-        
-        return {
-            "summary": tsunami_analysis["summary"],
-            "tsunami_risks": tsunami_analysis["top_risks"],
-            "all_regions": tsunami_analysis["all_regions"],
-            "recommendations": tsunami_analysis["recommendations"],
-            "query_type": "tsunami",
-            "conversation_history": conversation_manager.get_history(session_id)
-        }
-    
-    intelligent_response = generate_intelligent_response(request.prompt, df)
-    if intelligent_response:
-        conversation_manager.add_message(session_id, "assistant", intelligent_response)
-        return {
-            "summary": intelligent_response,
-            "query_type": "intelligent",
-            "conversation_history": conversation_manager.get_history(session_id)
-        }
-    
-    query = parse_prompt(request.prompt)
-    filtered_df = filter_data(df, query)
+    query = parse_prompt(request.prompt, conversation_manager.last_query(session_id))
+    found = answer(request.prompt, query)
+    conversation_manager.set_query(session_id, query)
+    return found
 
-    if filtered_df.empty:
-        response_text = "No ARGO data available for this query. Try asking about temperature, salinity, pressure, marine life, glaciers, or climate change."
-        conversation_manager.add_message(session_id, "assistant", response_text)
-        return {
-            "summary": response_text,
-            "chart": None,
-            "heatmap": None,
-            "probabilities": {},
-            "issues": [],
-            "location_insights": "No data available.",
-            "query_type": "general",
-            "show_visualizations": False,
-            "conversation_history": conversation_manager.get_history(session_id)
-        }
 
-    variable = query["variable"]
+@router.get("/status")
+def status():
+    """How fresh the live ARGO data is."""
+    return store.snapshot()[1]
 
-    stats = {
-        "variable": variable,
-        "mean_value": round(filtered_df[variable].mean(), 2),
-        "min_value": round(filtered_df[variable].min(), 2),
-        "max_value": round(filtered_df[variable].max(), 2),
-        "depth_range": (
-            int(filtered_df["pressure"].min()),
-            int(filtered_df["pressure"].max())
-        ),
-        "data_points": int(len(filtered_df)),
-        "total_records": len(df)
-    }
 
-    ai_summary = summarize(request.prompt, stats)
-    
-    # Generate visualizations only if requested
-    chart_json = temperature_depth_plot(filtered_df) if show_visualizations else None
-    heatmap_json = generate_heatmap(filtered_df, variable) if show_visualizations else None
-    prob_dist_json = generate_probability_distribution(filtered_df, variable) if show_visualizations else None
-    
-    anomalies = analyze_anomalies(filtered_df, variable)
-    location_insights = get_location_insights(filtered_df, query)
-    probabilities = calculate_probabilities(filtered_df, variable)
+@router.get("/sources")
+def sources():
+    """Every background dataset and its state."""
+    return [d.info() for d in [*DATASETS.values(), sst_history]]
 
-    conversation_manager.add_message(session_id, "assistant", ai_summary, metadata=stats)
 
-    return {
-        "summary": ai_summary,
-        "stats": stats,
-        "chart": chart_json,
-        "heatmap": heatmap_json,
-        "probability_distribution": prob_dist_json,
-        "probabilities": probabilities,
-        "issues": anomalies,
-        "location_insights": location_insights,
-        "query_type": "general",
-        "show_visualizations": show_visualizations,
-        "conversation_history": conversation_manager.get_history(session_id)
-    }
-
-@router.post("/train")
-def train():
-    """Train AI model on ARGO dataset"""
-    if df.empty:
-        return {"status": "error", "message": "No data available for training"}
-    
-    result = train_model(df)
-    if result:
-        return {"status": "success", "metrics": result}
-    return {"status": "error", "message": "Training failed"}
+@router.get("/health")
+def health():
+    """For the hosting platform: the server is up, whatever the state of the feeds."""
+    return {"status": "ok"}
