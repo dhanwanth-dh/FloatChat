@@ -1,1 +1,31 @@
 @import "tailwindcss";
+
+/* Phones held sideways: little height, so tighten vertical spacing. */
+@custom-variant short (@media (max-height: 500px));
+
+html {
+  background: #171717;
+  -webkit-text-size-adjust: 100%;
+}
+
+/* Everything is sized in rem, so this scales the whole page on very large screens. */
+@media (min-width: 2200px) {
+  html { font-size: 20px; }
+}
+@media (min-width: 3400px) {
+  html { font-size: 28px; }
+}
+
+/* Keep clear of notches, rounded corners and the home indicator. */
+.safe-x {
+  padding-left: max(1rem, env(safe-area-inset-left));
+  padding-right: max(1rem, env(safe-area-inset-right));
+}
+.safe-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+/* Let a finger scroll the page when it starts on a chart. */
+@media (pointer: coarse) {
+  .js-plotly-plot .drag { touch-action: pan-y !important; }
+}

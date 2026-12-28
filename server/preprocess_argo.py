@@ -1,82 +1,55 @@
-import pandas as pd
+"""Build the historical ARGO archive (2002-2025) from the IMOS export.
+
+It answers questions about past years and stands in if live data has never been
+downloaded. data/2.txt is not read: every row is also in 1.txt.
+
+    python preprocess_argo.py
+"""
+import os
 from pathlib import Path
 
-# ===== CONFIG =====
-INPUT_FILE = "data/1.txt"     # <-- your big txt file
-OUTPUT_FILE = "data/argo_clean.parquet"
-CHUNK_SIZE = 500_000                 # safe for low RAM
+import numpy as np
+import pandas as pd
 
-IMPORTANT_COLS = [
-    "juld",
-    "latitude",
-    "longitude",
-    "pres_adjusted",
-    "pres_adjusted_qc",
-    "temp_adjusted",
-    "temp_adjusted_qc",
-    "psal_adjusted",
-    "psal_adjusted_qc"
-]
+from services.live_data import ARCHIVE_FILE, COLUMNS, SERVER_DIR, thin_levels
+from services.regions import assign_basin
 
-def process_chunk(chunk):
-    # Keep required columns only
-    chunk = chunk[IMPORTANT_COLS]
+INPUT_FILE = SERVER_DIR / "data" / "1.txt"
+VALUES = {"pres_adjusted": "pressure", "temp_adjusted": "temperature", "psal_adjusted": "salinity"}
+KEYS = ["platform_number", "cycle_number", "direction", "juld", "latitude", "longitude", "position_qc"]
 
-    # Apply IMOS QC (1 = good, 2 = probably good)
-    chunk = chunk[
-        (chunk["pres_adjusted_qc"].isin([1, 2])) &
-        (chunk["temp_adjusted_qc"].isin([1, 2])) &
-        (chunk["psal_adjusted_qc"].isin([1, 2]))
-    ]
 
-    # Convert time
-    chunk["juld"] = pd.to_datetime(chunk["juld"], errors="coerce")
+def clean(raw):
+    numeric = [*VALUES, *(f"{c}_qc" for c in VALUES), "latitude", "longitude", "position_qc",
+               "platform_number", "cycle_number"]
+    # The QC columns hold text such as "1" and " ", so convert before comparing.
+    raw = raw.assign(**{c: pd.to_numeric(raw[c], errors="coerce") for c in numeric})
+    good = raw["position_qc"].isin([1, 2, 8])
+    for column in VALUES:
+        good &= raw[f"{column}_qc"].isin([1, 2])
+    df = raw[good].rename(columns=VALUES)
+    df["time"] = pd.to_datetime(df["juld"], errors="coerce", utc=True, format="ISO8601")
+    df = df.dropna(subset=["time", "latitude", "longitude", "platform_number", "cycle_number", *VALUES.values()])
+    df["platform"] = df["platform_number"].astype("int64").astype(str)
+    df["profile"] = (df["platform"] + "_" + df["cycle_number"].astype("int64").astype(str).str.zfill(3)
+                     + np.where(df["direction"] == "D", "D", ""))
+    df["basin"] = assign_basin(df["latitude"], df["longitude"])
+    return thin_levels(df)[COLUMNS].reset_index(drop=True)
 
-    # Rename columns (AI + UI friendly)
-    chunk.rename(columns={
-        "juld": "time",
-        "pres_adjusted": "pressure",
-        "temp_adjusted": "temperature",
-        "psal_adjusted": "salinity"
-    }, inplace=True)
 
-    return chunk.dropna()
+def main(input_file=INPUT_FILE, output_file=ARCHIVE_FILE):
+    columns = KEYS + [c for v in VALUES for c in (v, f"{v}_qc")]
+    raw = pd.read_csv(input_file, comment="#", usecols=columns, low_memory=False)
+    df = clean(raw)
+    if df.empty:
+        raise SystemExit(f"No usable rows in {input_file}; nothing written.")
+    output_file = Path(output_file)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    partial = output_file.with_suffix(".tmp")
+    df.to_parquet(partial)
+    os.replace(partial, output_file)
+    print(f"Read {len(raw):,} rows, kept {len(df):,} from {df['profile'].nunique():,} profiles -> {output_file}")
 
-def main():
-    output_path = Path(OUTPUT_FILE)
-    output_path.parent.mkdir(exist_ok=True)
-
-    first = True
-    rows_written = 0
-
-    print("🚀 Starting ARGO preprocessing...")
-
-    for chunk in pd.read_csv(
-        INPUT_FILE,
-        comment="#",
-        sep=",",
-        chunksize=CHUNK_SIZE,
-        low_memory=False
-    ):
-        clean_chunk = process_chunk(chunk)
-
-        if clean_chunk.empty:
-            continue
-
-        clean_chunk.to_parquet(
-            OUTPUT_FILE,
-            engine="pyarrow",
-            compression="snappy",
-            append=not first
-        )
-
-        rows_written += len(clean_chunk)
-        first = False
-
-        print(f"✅ Processed {rows_written:,} rows")
-
-    print("🎉 DONE!")
-    print(f"Saved to: {OUTPUT_FILE}")
 
 if __name__ == "__main__":
     main()
